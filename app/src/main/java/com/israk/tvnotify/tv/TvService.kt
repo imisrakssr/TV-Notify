@@ -251,6 +251,7 @@ class TvService : Service() {
                         if (Icons.save(this, pkg, m.optString("png"))) App.ui { overlay.iconArrived(pkg) }
                     }
                     "apps" -> TvPrefs.mergeApps(m.optJSONArray("list"))
+                    "count" -> { val n = m.optInt("n"); App.ui { overlay.setCount(n) } }
                     "bye" -> break
                 }
             }
@@ -261,6 +262,7 @@ class TvService : Service() {
             runCatching { s.close() }
             if (me != null && current === me) {
                 current = null
+                App.ui { overlay.setCount(0) }
                 phoneName = null
                 phoneAddress = null
                 changed()
@@ -273,6 +275,7 @@ class TvService : Service() {
         "blocked" to TvPrefs.blocked.toList(),
         "content" to TvPrefs.content,
         "otp" to TvPrefs.hideOtp,
+        "skipSilent" to TvPrefs.skipSilent,
     )
 
     /** Settings changed on the TV: tell the phone, so filtered apps and hidden text never leave it. */

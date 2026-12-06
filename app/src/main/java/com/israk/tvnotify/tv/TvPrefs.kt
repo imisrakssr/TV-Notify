@@ -45,6 +45,10 @@ object TvPrefs {
     var sound by BoolPref("sound", true)
     var interactive by BoolPref("interactive", false)
     var bootStart by BoolPref("bootStart", true)
+    /** Don't show what was silenced on the phone. */
+    var skipSilent by BoolPref("skipSilent", true)
+    /** Bell + number of notifications still in the phone's notification panel. */
+    var counter by BoolPref("counter", true)
 
     val durationMs: Long get() = DURATIONS[durationIdx.coerceIn(0, DURATIONS.lastIndex)] * 1000L
     val opacity: Int get() = OPACITY[opacityIdx.coerceIn(0, OPACITY.lastIndex)]

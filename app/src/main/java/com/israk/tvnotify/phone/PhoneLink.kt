@@ -65,6 +65,9 @@ object PhonePrefs {
     var hideOtp: Boolean
         get() = p.getBoolean("hideOtp", true)
         set(v) { p.edit().putBoolean("hideOtp", v).apply() }
+    var skipSilent: Boolean
+        get() = p.getBoolean("skipSilent", true)
+        set(v) { p.edit().putBoolean("skipSilent", v).apply() }
 
     /** 0 = sending, Long.MAX_VALUE = paused until resumed, else paused until that time. */
     var pausedUntil: Long
@@ -172,6 +175,13 @@ object PhoneLink {
         }
     }
 
+    /** For state that only matters now (the unread count): sent only while connected, never queued. */
+    fun sendIfConnected(o: JSONObject) {
+        if (state != State.CONNECTED) return
+        val item = System.currentTimeMillis() to o
+        while (!out.offer(item)) out.poll()
+    }
+
     /** Liveness check from outside (UI, notification arrives): reconnects if the TV went quiet. */
     val isAlive: Boolean get() = state == State.CONNECTED && System.currentTimeMillis() - lastRx < 40_000
 
@@ -253,6 +263,7 @@ object PhoneLink {
             lastRx = System.currentTimeMillis()
             connectedSince = System.currentTimeMillis()
             set(State.CONNECTED, null)
+            NotifyListener.instance?.requestCount()
             w.send(Proto.obj("apps").put("list", Apps.launcherApps(App.instance)))
 
             sk.soTimeout = 45_000
@@ -266,6 +277,8 @@ object PhoneLink {
                                 PhonePrefs.blocked = Proto.strings(m.optJSONArray("blocked")).toSet()
                                 PhonePrefs.content = m.optInt("content", Proto.CONTENT_FULL)
                                 PhonePrefs.hideOtp = m.optBoolean("otp", true)
+                                PhonePrefs.skipSilent = m.optBoolean("skipSilent", true)
+                                NotifyListener.instance?.requestCount()
                             }
                             "needIcon" -> {
                                 val pkg = m.optString("pkg")

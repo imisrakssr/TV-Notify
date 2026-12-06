@@ -168,6 +168,9 @@ class TvActivity : Activity() {
         f.choice("Message content", TvPrefs.CONTENT, { TvPrefs.content }, "Privacy: what the TV shows of each notification") {
             TvPrefs.content = it; svc()?.pushConfig()
         }
+        f.toggle("Skip silent notifications", "What you silenced on the phone doesn't show on the TV", { TvPrefs.skipSilent }) {
+            TvPrefs.skipSilent = it; svc()?.pushConfig()
+        }
         f.toggle("Hide OTP & verification codes", "Codes show as ••••••", { TvPrefs.hideOtp }) {
             TvPrefs.hideOtp = it; svc()?.pushConfig()
         }
@@ -181,6 +184,9 @@ class TvActivity : Activity() {
         f.choice("Display time", TvPrefs.DURATIONS.map { "$it seconds" }, { TvPrefs.durationIdx }) { TvPrefs.durationIdx = it }
         f.choice("Card size", TvPrefs.SIZES, { TvPrefs.size }) { TvPrefs.size = it; appearanceChanged() }
         f.choice("Background opacity", TvPrefs.OPACITY.map { "$it%" }, { TvPrefs.opacityIdx }) { TvPrefs.opacityIdx = it; appearanceChanged() }
+        f.toggle("Unread counter", "Bell with the number of notifications still on your phone", { TvPrefs.counter }) {
+            TvPrefs.counter = it; svc()?.overlay?.updateBadge()
+        }
         f.choice("Theme", listOf("Dark", "Light"), { if (TvPrefs.light) 1 else 0 }) { TvPrefs.light = it == 1; appearanceChanged() }
         f.choice(
             "Remote control", listOf("Passive", "Interactive"), { if (TvPrefs.interactive) 1 else 0 },

@@ -40,6 +40,8 @@ class NotifyListener : NotificationListenerService() {
     companion object {
         @Volatile var bound = false
             private set
+        @Volatile var instance: NotifyListener? = null
+            private set
 
         fun isEnabled(ctx: Context): Boolean {
             val flat = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: return false
@@ -63,6 +65,8 @@ class NotifyListener : NotificationListenerService() {
     override fun onListenerConnected() {
         Trace.log("notification listener connected")
         bound = true
+        instance = this
+        requestCount()
         PhoneLink.start()
         PhoneLink.changed()
     }
@@ -70,16 +74,55 @@ class NotifyListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         Trace.log("notification listener disconnected by Android")
         bound = false
+        instance = null
         PhoneLink.changed()
         runCatching { requestRebind(ComponentName(this, NotifyListener::class.java)) }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         runCatching { forward(sbn) }
+        requestCount()
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         if (sentSig.remove(sbn.key) != null) PhoneLink.send(Proto.obj("remove", "key" to sbn.key))
+        requestCount()
+    }
+
+    private val countNow = Runnable {
+        val n = runCatching { activeNotifications?.count { !isCall(it) && eligible(it) } ?: 0 }.getOrDefault(0)
+        PhoneLink.sendIfConnected(Proto.obj("count", "n" to n))
+    }
+
+    /** Sends the number of notifications still in the panel (the TV's bell counter), a moment after changes settle. */
+    fun requestCount() {
+        App.main.removeCallbacks(countNow)
+        App.main.postDelayed(countNow, 400)
+    }
+
+    private fun isCall(sbn: StatusBarNotification): Boolean {
+        val n = sbn.notification
+        return n.category == Notification.CATEGORY_CALL || (sbn.packageName in DIALERS && sbn.isOngoing && n.fullScreenIntent != null)
+    }
+
+    /** Is this a normal notification worth showing on the TV (and counting)? */
+    private fun eligible(sbn: StatusBarNotification): Boolean {
+        val pkg = sbn.packageName
+        if (pkg == packageName || pkg in PhonePrefs.blocked) return false
+        val n = sbn.notification
+        val ex = n.extras
+        if (sbn.isOngoing || !sbn.isClearable) return false
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return false
+        if (n.category in SKIP_CATEGORIES) return false
+        if (ex.containsKey(Notification.EXTRA_MEDIA_SESSION)) return false
+        if (ex.getString(Notification.EXTRA_TEMPLATE)?.contains("MediaStyle") == true) return false
+        val rank = Ranking()
+        if (currentRanking?.getRanking(sbn.key, rank) == true) {
+            if (rank.importance <= NotificationManager.IMPORTANCE_MIN) return false
+            // "Silent" on the phone = low importance
+            if (PhonePrefs.skipSilent && rank.importance <= NotificationManager.IMPORTANCE_LOW) return false
+        }
+        return ex.getCharSequence(Notification.EXTRA_TITLE) != null || ex.getCharSequence(Notification.EXTRA_TEXT) != null
     }
 
     private fun forward(sbn: StatusBarNotification) {
@@ -90,8 +133,8 @@ class NotifyListener : NotificationListenerService() {
 
         val n = sbn.notification
         val ex = n.extras
-        val isCall = n.category == Notification.CATEGORY_CALL || (pkg in DIALERS && sbn.isOngoing && n.fullScreenIntent != null)
-        if (isCall) {
+        val call = isCall(sbn)
+        if (call) {
             // CallStyle (Android 12+): 1 incoming, 2 ongoing, 3 screening
             val incoming = when (ex.getInt("android.callType", -1)) {
                 1, 3 -> true
@@ -103,14 +146,10 @@ class NotifyListener : NotificationListenerService() {
                 if (sentSig.remove(sbn.key) != null) PhoneLink.send(Proto.obj("remove", "key" to sbn.key))
                 return
             }
-        } else {
-            if (sbn.isOngoing || !sbn.isClearable) return
-            if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
-            if (n.category in SKIP_CATEGORIES) return
-            if (ex.containsKey(Notification.EXTRA_MEDIA_SESSION)) return
-            if (ex.getString(Notification.EXTRA_TEMPLATE)?.contains("MediaStyle") == true) return
-            val rank = Ranking()
-            if (currentRanking?.getRanking(sbn.key, rank) == true && rank.importance <= NotificationManager.IMPORTANCE_MIN) return
+        } else if (!eligible(sbn)) {
+            // e.g. silenced on the phone: take it off the TV too if it was shown before
+            if (sentSig.remove(sbn.key) != null) PhoneLink.send(Proto.obj("remove", "key" to sbn.key))
+            return
         }
 
         var title = (ex.getCharSequence(Notification.EXTRA_TITLE) ?: ex.getCharSequence(Notification.EXTRA_TITLE_BIG))?.toString().orEmpty()
@@ -120,7 +159,7 @@ class NotifyListener : NotificationListenerService() {
             ?: ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.lastOrNull()?.toString()
             ?: ""
         if (!conv.isNullOrBlank() && conv != title) title = if (title.isBlank()) conv else "$title · $conv"
-        if (isCall && text.isBlank()) text = "Incoming call"
+        if (call && text.isBlank()) text = "Incoming call"
         title = title.trim().take(140)
         text = text.trim().take(1200)
         if (title.isBlank() && text.isBlank()) return
@@ -138,11 +177,11 @@ class NotifyListener : NotificationListenerService() {
             app = Apps.label(this, pkg),
             title = title,
             text = text,
-            call = isCall,
+            call = call,
             time = sbn.postTime,
             avatar = if (content == Proto.CONTENT_APP) null else avatar(n),
         )
-        Trace.log("forward ${if (isCall) "call" else "notification"} from $pkg (link ${PhoneLink.state})")
+        Trace.log("forward ${if (call) "call" else "notification"} from $pkg (link ${PhoneLink.state})")
         PhoneLink.send(Privacy.apply(raw, content, PhonePrefs.hideOtp).toJson())
         PhoneLink.sent++
     }

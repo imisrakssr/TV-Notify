@@ -105,6 +105,7 @@ class Overlay(private val ctx: Context) {
             removeNow(old)
         }
         val r = ensureWindow(lk, focus) ?: return
+        removeBadge() // the toasts take the corner; the counter comes back when they are gone
         while (cards.size >= MAX_CARDS) cards.values.first().let { removeNow(it) }
 
         val card = build(n, lk)
@@ -169,6 +170,7 @@ class Overlay(private val ctx: Context) {
 
     fun release() {
         clearNow()
+        removeBadge()
         pool?.release()
         pool = null
         soundReady = false
@@ -215,10 +217,93 @@ class Overlay(private val ctx: Context) {
     }
 
     private fun detach() {
-        val r = root ?: return
+        val r = root
         root = null
         params = null
-        runCatching { wm.removeView(r) }
+        if (r != null) runCatching { wm.removeView(r) }
+        updateBadge()
+    }
+
+    // ---------------------------------------------------------------- unread counter
+
+    private var count = 0
+    private var badge: View? = null
+    private var badgeText: TextView? = null
+    private var badgeFor = ""
+
+    /** Number of notifications still in the phone's notification panel (0 hides the counter). */
+    fun setCount(n: Int) {
+        count = n.coerceAtLeast(0)
+        updateBadge()
+    }
+
+    /** Shows the bell + number in the toast corner when there are no toasts, if enabled. */
+    fun updateBadge() {
+        val want = TvPrefs.counter && count > 0 && cards.isEmpty() && root == null && canDraw()
+        if (!want) { removeBadge(); return }
+        val label = if (count > 99) "99+" else count.toString()
+        val signature = "${TvPrefs.position}/${TvPrefs.size}/${TvPrefs.light}/${TvPrefs.opacityIdx}"
+        if (badge != null && signature == badgeFor) { badgeText?.text = label; return }
+        removeBadge()
+        badgeFor = signature
+        val lk = look()
+        val iconDp = when (TvPrefs.size) { 0 -> 16; 2 -> 24; else -> 20 }
+        val v = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val ph = Ui.dp(ctx, iconDp * 0.6f)
+            val pv = Ui.dp(ctx, iconDp * 0.4f)
+            setPadding(ph, pv, ph, pv)
+            // same look as the toasts (theme, opacity); in the light theme the pill uses the accent so white stays readable
+            val bg = if (TvPrefs.light) (lk.accent and 0x00FFFFFF) or ((TvPrefs.opacity * 255 / 100) shl 24) else lk.bg
+            background = GradientDrawable().apply {
+                setColor(bg)
+                cornerRadius = Ui.dp(ctx, 50).toFloat()
+                setStroke(Ui.dp(ctx, 1), 0x26FFFFFF)
+            }
+            elevation = Ui.dp(ctx, 8).toFloat()
+        }
+        v.addView(ImageView(ctx).apply { setImageResource(R.drawable.ic_bell) }, LinearLayout.LayoutParams(Ui.dp(ctx, iconDp), Ui.dp(ctx, iconDp)))
+        val t = Ui.text(ctx, label, lk.titleSp, 0xFFFFFFFF.toInt(), true)
+        v.addView(t, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = Ui.dp(ctx, iconDp * 0.35f)
+        })
+        // a frame gives the shadow room inside the window
+        val frame = android.widget.FrameLayout(ctx).apply {
+            clipChildren = false
+            clipToPadding = false
+            val m = Ui.dp(ctx, 10)
+            setPadding(m, m, m, m)
+            addView(v)
+        }
+        val margin = Ui.dp(ctx, 28) - Ui.dp(ctx, 10)
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = (if (atTop) Gravity.TOP else Gravity.BOTTOM) or (if (atRight) Gravity.RIGHT else Gravity.LEFT)
+            x = margin
+            y = margin
+            title = "TV Notify counter"
+        }
+        if (runCatching { wm.addView(frame, lp) }.isFailure) return
+        badge = frame
+        badgeText = t
+        v.alpha = 0f
+        v.scaleX = 0.8f
+        v.scaleY = 0.8f
+        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(DecelerateInterpolator(2f)).start()
+    }
+
+    private fun removeBadge() {
+        val b = badge ?: return
+        badge = null
+        badgeText = null
+        runCatching { wm.removeView(b) }
     }
 
     // ---------------------------------------------------------------- remote keys (interactive mode)
