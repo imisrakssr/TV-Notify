@@ -9,7 +9,7 @@ right screen by itself (Android TV → receiver, everything else → sender).
 1. **TV** (Mi TV Stick / Android TV): install the APK, open TV Notify once. Android TV hides the overlay
    permission, so on the PC run `tools/grant-tv-notify.bat` (copy it into the platform-tools folder):
    ```
-   adb connect 192.168.0.2
+   adb connect 192.168.0.5
    adb shell appops set com.israk.tvnotify SYSTEM_ALERT_WINDOW allow
    adb shell dumpsys deviceidle whitelist +com.israk.tvnotify
    ```

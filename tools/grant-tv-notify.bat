@@ -2,10 +2,10 @@
 setlocal EnableDelayedExpansion
 rem TV Notify helper: installs the newest TVNotify APK from this folder on the TV (if there is one)
 rem and grants the overlay permission + battery exemption that Android TV hides from its settings.
-rem Usage: grant-tv-notify.bat [TV-IP]   (default 192.168.0.2)
+rem Usage: grant-tv-notify.bat [TV-IP]   (default 192.168.0.5)
 cd /d "%~dp0"
 set "TV=%~1"
-if "%TV%"=="" set "TV=192.168.0.2"
+if "%TV%"=="" set "TV=192.168.0.5"
 set "DEV=%TV%:5555"
 set "PKG=com.israk.tvnotify"
 
