@@ -18,6 +18,7 @@ import com.israk.tvnotify.App
 import com.israk.tvnotify.common.LineReader
 import com.israk.tvnotify.common.LineWriter
 import com.israk.tvnotify.common.Proto
+import com.israk.tvnotify.common.Trace
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -109,7 +110,8 @@ object PhoneLink {
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = java.lang.Object()
     private var worker: Thread? = null
-    private val out = LinkedBlockingQueue<JSONObject>(64)
+    /** Waiting messages with the time they were queued; kept across reconnects, dropped when older than 60 s. */
+    private val out = LinkedBlockingQueue<Pair<Long, JSONObject>>(64)
     @Volatile private var sock: Socket? = null
     /** Last time anything arrived from the TV (it answers every ping). */
     @Volatile private var lastRx = 0L
@@ -139,7 +141,8 @@ object PhoneLink {
             runCatching {
                 App.instance.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
                     object : ConnectivityManager.NetworkCallback() {
-                        override fun onAvailable(network: Network) = kick()
+                        override fun onAvailable(network: Network) { Trace.log("phone network available"); kick() }
+                        override fun onLost(network: Network) { Trace.log("phone network lost") }
                     })
             }
         }
@@ -155,10 +158,22 @@ object PhoneLink {
         kick()
     }
 
+    /**
+     * Queues a message for the TV. If the link is down (the phone's OS may have cut it while the app was in the
+     * background) this also wakes the worker so it reconnects right away and delivers it.
+     */
     fun send(o: JSONObject) {
-        if (state != State.CONNECTED) return
-        while (!out.offer(o)) out.poll()
+        if (PhonePrefs.token == null || PhonePrefs.stopped) return
+        val item = System.currentTimeMillis() to o
+        while (!out.offer(item)) out.poll()
+        if (state != State.CONNECTED) {
+            Trace.log("queued ${o.optString("t")} while $state, reconnecting now")
+            kick()
+        }
     }
+
+    /** Liveness check from outside (UI, notification arrives): reconnects if the TV went quiet. */
+    val isAlive: Boolean get() = state == State.CONNECTED && System.currentTimeMillis() - lastRx < 40_000
 
     // ------------------------------------------------------------------ worker
 
@@ -176,14 +191,15 @@ object PhoneLink {
                     PhonePrefs.stopped -> { set(State.STOPPED, "Disconnected. Tap Reconnect to start again."); pause(60_000) }
                     else -> {
                         if (session()) failures = 0 else failures++
-                        if (PhonePrefs.token != null && !PhonePrefs.stopped) {
+                        if (PhonePrefs.token != null && !PhonePrefs.stopped && out.isEmpty()) {
                             val wait = BACKOFF[minOf(failures, BACKOFF.lastIndex)]
                             pause(wait)
-                        }
+                        } else if (!out.isEmpty()) pause(1_000)
                     }
                 }
             } catch (_: InterruptedException) {
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Trace.log("worker: " + Trace.why(e))
                 pause(5_000)
             }
         }
@@ -195,17 +211,21 @@ object PhoneLink {
     private fun session(): Boolean {
         val name = PhonePrefs.tvName ?: "your TV"
         set(State.CONNECTING, null)
+        Trace.log("connecting to ${PhonePrefs.host}:${PhonePrefs.port}")
         var s = PhonePrefs.host?.let { connect(it, PhonePrefs.port) }
         if (s == null) {
+            Trace.log("saved address failed, searching the Wi-Fi")
             set(State.SEARCHING, null)
             val found = PhonePrefs.tvId?.let { Discovery.findById(App.instance, it, 7_000) }
             if (found != null) {
+                Trace.log("found TV at ${found.host}:${found.port}")
                 PhonePrefs.host = found.host
                 PhonePrefs.port = found.port
                 s = connect(found.host, found.port)
             }
         }
         if (s == null) {
+            Trace.log("TV not found")
             set(State.SEARCHING, "$name isn't reachable. Is it on, with TV Notify running, on this Wi-Fi?")
             return false
         }
@@ -220,13 +240,16 @@ object PhoneLink {
             when (first.optString("t")) {
                 "welcome" -> first.optString("name").takeIf { it.isNotBlank() }?.let { PhonePrefs.tvName = it }
                 "denied" -> {
+                    Trace.log("TV denied: ${first.optString("reason")}")
                     if (first.optBoolean("unpaired")) PhonePrefs.clearPairing()
                     set(State.NOT_PAIRED, first.optString("reason", "The TV refused the connection"))
                     return false
                 }
                 else -> return false
             }
-            out.clear()
+            val stale = System.currentTimeMillis() - 60_000
+            out.removeIf { it.first < stale }
+            Trace.log("connected (${out.size} waiting)")
             lastRx = System.currentTimeMillis()
             connectedSince = System.currentTimeMillis()
             set(State.CONNECTED, null)
@@ -250,7 +273,9 @@ object PhoneLink {
                             }
                         }
                     }
-                } catch (_: Exception) {
+                    Trace.log("reader: TV closed the connection")
+                } catch (e: Exception) {
+                    Trace.log("reader: " + Trace.why(e))
                 } finally { runCatching { sk.close() } }
             }
             var lastPing = 0L
@@ -258,17 +283,22 @@ object PhoneLink {
                 val now = System.currentTimeMillis()
                 val stopAt = PhonePrefs.stopAt
                 if (PhonePrefs.token == null || PhonePrefs.stopped || stopAt in 1..now) {
+                    Trace.log("stopping (unpaired / stopped / timer)")
                     runCatching { w.send(Proto.obj("bye")) }
                     break
                 }
                 // nothing from the TV for 40 s (it answers every ping): the link is dead (TV off, IP changed…)
-                if (now - lastRx > 40_000) break
+                if (now - lastRx > 40_000) { Trace.log("no reply from the TV for 40 s, reconnecting"); break }
                 if (now - lastPing >= PING_MS) { w.send(Proto.obj("ping")); lastPing = now }
-                val m = out.poll(PING_MS, TimeUnit.MILLISECONDS)
-                if (m != null) w.send(m)
+                val m = out.poll(PING_MS, TimeUnit.MILLISECONDS) ?: continue
+                try { w.send(m.second) } catch (e: IOException) {
+                    out.offer(m) // not delivered: keep it for the next connection
+                    throw e
+                }
             }
             return true
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            Trace.log("link: " + Trace.why(e))
             return state == State.CONNECTED
         } finally {
             runCatching { sk.close() }

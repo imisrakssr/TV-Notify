@@ -26,6 +26,7 @@ import com.israk.tvnotify.BuildConfig
 import com.israk.tvnotify.common.Form
 import com.israk.tvnotify.common.Proto
 import com.israk.tvnotify.common.Row
+import com.israk.tvnotify.common.Trace
 import com.israk.tvnotify.common.Ui
 import com.israk.tvnotify.common.UpdateDialog
 import com.israk.tvnotify.common.Updater
@@ -194,6 +195,9 @@ class TvActivity : Activity() {
         f.header("System")
         batteryRow = f.action("Battery optimization") { batteryHelp() }
         f.toggle("Start when the TV turns on", null, { TvPrefs.bootStart }) { TvPrefs.bootStart = it }
+        f.action("Connection log", "What happened to the phone connection") {
+            Ui.dialog(this).setTitle("Connection log").setMessage(Trace.dump()).setPositiveButton("Close", null).show()
+        }
 
         f.header("About")
         updateRow = f.action("Check for updates") { UpdateDialog.check(this) }

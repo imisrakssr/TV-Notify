@@ -25,6 +25,7 @@ import com.israk.tvnotify.common.LineWriter
 import com.israk.tvnotify.common.Notif
 import com.israk.tvnotify.common.Privacy
 import com.israk.tvnotify.common.Proto
+import com.israk.tvnotify.common.Trace
 import org.json.JSONObject
 import java.io.IOException
 import java.net.DatagramPacket
@@ -203,6 +204,7 @@ class TvService : Service() {
             s.soTimeout = 15_000
             val r = LineReader(s.getInputStream())
             val w = LineWriter(s.getOutputStream())
+            Trace.log("connection from ${s.inetAddress?.hostAddress}")
             val hello = r.readJson() ?: return
             if (hello.optString("t") != "hello") return
             val device = hello.optString("device").ifBlank { "Phone" }.take(40)
@@ -220,12 +222,14 @@ class TvService : Service() {
                 }
             }
             if (!ok) {
+                Trace.log("refused ${device}: ${if (token.isNotEmpty()) "old token" else "wrong PIN"}")
                 val reason = if (token.isNotEmpty()) "This TV is now paired with another phone. Pair again." else "Wrong PIN. Check the PIN on the TV."
                 w.send(Proto.obj("denied", "reason" to reason, "unpaired" to token.isNotEmpty()))
                 return
             }
             val c = Client(s, w)
             me = c
+            Trace.log("phone ${device} connected" + if (current != null) " (replacing the old connection)" else "")
             current?.let { old -> if (old !== c) runCatching { old.sock.close() } }
             current = c
             TvPrefs.phoneName = device
@@ -250,7 +254,9 @@ class TvService : Service() {
                     "bye" -> break
                 }
             }
-        } catch (_: Exception) {
+            if (me != null) Trace.log("phone closed the connection")
+        } catch (e: Exception) {
+            if (me != null) Trace.log("phone link: " + Trace.why(e) + (if (e is java.net.SocketTimeoutException) " (no ping for 45 s)" else ""))
         } finally {
             runCatching { s.close() }
             if (me != null && current === me) {
@@ -303,6 +309,7 @@ class TvService : Service() {
         val ip = localIp()
         if (ip != lastIp || forceAdvertise) {
             // the phone's connection was to the old address: drop it so it reconnects to the new one right away
+            if (ip != lastIp) Trace.log("TV IP is now $ip (was $lastIp)")
             if (ip != lastIp) current?.let { c -> io.execute { runCatching { c.sock.close() } } }
             lastIp = ip
             forceAdvertise = false

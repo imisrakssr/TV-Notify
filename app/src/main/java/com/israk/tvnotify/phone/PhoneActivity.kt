@@ -30,6 +30,7 @@ import com.israk.tvnotify.common.Form
 import com.israk.tvnotify.common.Notif
 import com.israk.tvnotify.common.Proto
 import com.israk.tvnotify.common.Row
+import com.israk.tvnotify.common.Trace
 import com.israk.tvnotify.common.Ui
 import com.israk.tvnotify.common.UpdateDialog
 import com.israk.tvnotify.common.Updater
@@ -163,6 +164,8 @@ class PhoneActivity : Activity() {
             PhoneLink.changed()
         }
         f.action("Send a test notification") { sendTest() }
+        f.action("Keep running in the background", "${Oem.name} settings so the phone stays connected when minimised") { backgroundHelp() }
+        f.action("Connection log", "What happened to the connection, for troubleshooting") { showLog() }
 
         f.header("App")
         f.choice("Device mode", listOf("Auto", "Phone (sender)", "TV (receiver)"), { App.modeOverride },
@@ -394,6 +397,28 @@ class PhoneActivity : Activity() {
                 PhoneLink.kick()
                 PhoneLink.changed()
             }.show()
+    }
+
+    private fun backgroundHelp() {
+        val b = Ui.dialog(this).setTitle("Keep running in the background")
+            .setMessage(Oem.steps)
+            .setNegativeButton("App info") { _, _ -> Oem.openAppInfo(this) }
+            .setNeutralButton("Close", null)
+        if (Oem.hasAutostart) b.setPositiveButton("Autostart") { _, _ -> if (!Oem.openAutostart(this)) Oem.openAppInfo(this) }
+        b.show()
+    }
+
+    private fun showLog() {
+        val text = "TV Notify v${BuildConfig.VERSION_NAME} · ${PhoneLink.deviceName()} · Android ${Build.VERSION.RELEASE}\n" +
+            "State: ${PhoneLink.state} · listener ${if (NotifyListener.bound) "on" else "off"} · service ${if (PhoneService.running) "on" else "off"}\n\n" +
+            Trace.dump()
+        Ui.dialog(this).setTitle("Connection log").setMessage(text)
+            .setPositiveButton("Copy") { _, _ ->
+                getSystemService(android.content.ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("TV Notify log", text))
+                Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null).show()
     }
 
     private fun sendTest() {

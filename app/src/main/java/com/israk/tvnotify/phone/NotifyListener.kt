@@ -25,6 +25,7 @@ import com.israk.tvnotify.R
 import com.israk.tvnotify.common.Notif
 import com.israk.tvnotify.common.Privacy
 import com.israk.tvnotify.common.Proto
+import com.israk.tvnotify.common.Trace
 import com.israk.tvnotify.phone.Apps.toBitmap
 import java.io.ByteArrayOutputStream
 import java.text.DateFormat
@@ -60,12 +61,14 @@ class NotifyListener : NotificationListenerService() {
     private val sentSig = LinkedHashMap<String, String>()
 
     override fun onListenerConnected() {
+        Trace.log("notification listener connected")
         bound = true
         PhoneLink.start()
         PhoneLink.changed()
     }
 
     override fun onListenerDisconnected() {
+        Trace.log("notification listener disconnected by Android")
         bound = false
         PhoneLink.changed()
         runCatching { requestRebind(ComponentName(this, NotifyListener::class.java)) }
@@ -82,7 +85,7 @@ class NotifyListener : NotificationListenerService() {
     private fun forward(sbn: StatusBarNotification) {
         val pkg = sbn.packageName
         if (pkg == packageName) return
-        if (PhoneLink.state != PhoneLink.State.CONNECTED || PhonePrefs.isPaused) return
+        if (PhonePrefs.token == null || PhonePrefs.stopped || PhonePrefs.isPaused) return
         if (pkg in PhonePrefs.blocked) return
 
         val n = sbn.notification
@@ -139,6 +142,7 @@ class NotifyListener : NotificationListenerService() {
             time = sbn.postTime,
             avatar = if (content == Proto.CONTENT_APP) null else avatar(n),
         )
+        Trace.log("forward ${if (isCall) "call" else "notification"} from $pkg (link ${PhoneLink.state})")
         PhoneLink.send(Privacy.apply(raw, content, PhonePrefs.hideOtp).toJson())
         PhoneLink.sent++
     }
@@ -257,7 +261,8 @@ class PhoneService : Service() {
                 startForeground(StatusNotif.ID, StatusNotif.build(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             else startForeground(StatusNotif.ID, StatusNotif.build(this))
         }.isSuccess
-        if (!ok) { stopSelf(); return }
+        if (!ok) { Trace.log("foreground service refused by Android"); stopSelf(); return }
+        Trace.log("foreground service started")
         running = true
         PhoneLink.start()
     }
@@ -265,6 +270,7 @@ class PhoneService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
+        Trace.log("foreground service stopped")
         running = false
         PhoneLink.changed()
         super.onDestroy()
