@@ -14,6 +14,7 @@ import android.text.InputType
 import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -106,6 +107,20 @@ class PhoneActivity : Activity() {
         buildForm()
         col.addView(form.root)
 
+        val top = col.paddingTop
+        val bottom = col.paddingBottom
+        // Android 15 draws apps edge-to-edge: keep the content clear of the status and navigation bars
+        col.setOnApplyWindowInsetsListener { v, insets ->
+            val (sTop, sBottom) = if (Build.VERSION.SDK_INT >= 30) {
+                val i = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                i.top to i.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetTop to insets.systemWindowInsetBottom
+            }
+            v.setPadding(v.paddingLeft, top + sTop, v.paddingRight, bottom + sBottom)
+            insets
+        }
         return ScrollView(c).apply {
             setBackgroundColor(Ui.BG)
             isFillViewport = true
