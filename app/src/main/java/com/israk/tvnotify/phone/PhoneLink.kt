@@ -21,7 +21,12 @@ import com.israk.tvnotify.common.Proto
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -106,6 +111,8 @@ object PhoneLink {
     private var worker: Thread? = null
     private val out = LinkedBlockingQueue<JSONObject>(64)
     @Volatile private var sock: Socket? = null
+    /** Last time anything arrived from the TV (it answers every ping). */
+    @Volatile private var lastRx = 0L
     @Volatile private var netCallbackSet = false
 
     private val watchers = CopyOnWriteArrayList<() -> Unit>()
@@ -220,15 +227,17 @@ object PhoneLink {
                 else -> return false
             }
             out.clear()
+            lastRx = System.currentTimeMillis()
             connectedSince = System.currentTimeMillis()
             set(State.CONNECTED, null)
             w.send(Proto.obj("apps").put("list", Apps.launcherApps(App.instance)))
 
-            sk.soTimeout = 70_000
+            sk.soTimeout = 45_000
             val reader = thread(name = "tv-link-read", isDaemon = true) {
                 try {
                     while (true) {
                         val m = r.readJson() ?: break
+                        lastRx = System.currentTimeMillis()
                         when (m.optString("t")) {
                             "cfg" -> {
                                 PhonePrefs.blocked = Proto.strings(m.optJSONArray("blocked")).toSet()
@@ -244,14 +253,19 @@ object PhoneLink {
                 } catch (_: Exception) {
                 } finally { runCatching { sk.close() } }
             }
+            var lastPing = 0L
             while (!sk.isClosed && reader.isAlive) {
+                val now = System.currentTimeMillis()
                 val stopAt = PhonePrefs.stopAt
-                if (PhonePrefs.token == null || PhonePrefs.stopped || stopAt in 1..System.currentTimeMillis()) {
+                if (PhonePrefs.token == null || PhonePrefs.stopped || stopAt in 1..now) {
                     runCatching { w.send(Proto.obj("bye")) }
                     break
                 }
-                val m = out.poll(20, TimeUnit.SECONDS)
-                w.send(m ?: Proto.obj("ping"))
+                // nothing from the TV for 40 s (it answers every ping): the link is dead (TV off, IP changed…)
+                if (now - lastRx > 40_000) break
+                if (now - lastPing >= PING_MS) { w.send(Proto.obj("ping")); lastPing = now }
+                val m = out.poll(PING_MS, TimeUnit.MILLISECONDS)
+                if (m != null) w.send(m)
             }
             return true
         } catch (_: IOException) {
@@ -324,6 +338,7 @@ object PhoneLink {
     }
 
     private val BACKOFF = longArrayOf(2_000, 4_000, 8_000, 15_000, 30_000)
+    private const val PING_MS = 15_000L
 }
 
 /** App names and icons of this phone (for the TV's filter screen and the toast icons). */
@@ -386,9 +401,12 @@ class Discovery(ctx: Context, private val onFound: (Tv) -> Unit) {
     private var resolving = false
     private var listener: NsdManager.DiscoveryListener? = null
     private var mlock: WifiManager.MulticastLock? = null
+    @Volatile private var probing = false
 
     fun start() {
         if (listener != null) return
+        probing = true
+        thread(name = "tv-probe", isDaemon = true) { probe() }
         mlock = runCatching {
             app.getSystemService(WifiManager::class.java).createMulticastLock("tvnotify").apply { setReferenceCounted(false); acquire() }
         }.getOrNull()
@@ -407,10 +425,47 @@ class Discovery(ctx: Context, private val onFound: (Tv) -> Unit) {
     }
 
     fun stop() {
+        probing = false
         listener?.let { l -> runCatching { nsd.stopServiceDiscovery(l) } }
         listener = null
         runCatching { mlock?.release() }
         mlock = null
+    }
+
+    /** UDP broadcast probe: the TV answers with its id, name and port. Works even when mDNS is slow or blocked. */
+    private fun probe() {
+        val sock = runCatching { DatagramSocket().apply { broadcast = true; soTimeout = 700 } }.getOrNull() ?: return
+        try {
+            val targets = broadcastAddresses()
+            val msg = Proto.PROBE.toByteArray()
+            val buf = ByteArray(512)
+            var round = 0
+            while (probing && round < 8) {
+                if (round % 2 == 0) for (t in targets) runCatching { sock.send(DatagramPacket(msg, msg.size, t, Proto.BEACON_PORT)) }
+                round++
+                while (probing) {
+                    val pk = DatagramPacket(buf, buf.size)
+                    try { sock.receive(pk) } catch (e: SocketTimeoutException) { break }
+                    val o = runCatching { JSONObject(String(pk.data, 0, pk.length, Charsets.UTF_8)) }.getOrNull() ?: continue
+                    if (o.optString("t") != "tv") continue
+                    val host = pk.address?.hostAddress ?: continue
+                    onFound(Tv(o.optString("name", "TV"), host, o.optInt("port", Proto.DEFAULT_PORT), o.optString("id")))
+                }
+            }
+        } catch (_: Exception) {
+        } finally { sock.close() }
+    }
+
+    private fun broadcastAddresses(): List<InetAddress> {
+        val list = ArrayList<InetAddress>()
+        runCatching {
+            for (ni in NetworkInterface.getNetworkInterfaces()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) ia.broadcast?.let { list += it }
+            }
+        }
+        runCatching { list += InetAddress.getByName("255.255.255.255") }
+        return list.distinct()
     }
 
     /** NSD resolves one service at a time on older Android, so resolve them in a queue. */

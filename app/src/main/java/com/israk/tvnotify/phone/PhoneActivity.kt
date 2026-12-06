@@ -155,7 +155,7 @@ class PhoneActivity : Activity() {
         }
         f.action("Pause for…", "Resumes by itself") { pauseFor() }
         timerRow = f.action("Disconnect timer", null) { disconnectTimer() }
-        f.toggle("Show connected notification", "A quiet ongoing notification with Pause / Resume",
+        f.toggle("Show connected notification", "With Pause / Resume. Off: kept silent and collapsed (Android needs it to stay connected in the background)",
             { PhonePrefs.showStatus }) { on ->
             PhonePrefs.showStatus = on
             if (on && Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)

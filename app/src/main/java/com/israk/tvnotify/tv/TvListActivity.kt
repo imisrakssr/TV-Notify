@@ -60,6 +60,10 @@ class TvListActivity : Activity() {
             f.note("Nothing yet. The last 40 notifications from your phone show up here, also the ones that arrived during Do Not Disturb.")
             return
         }
+        f.action("Clear all", "Remove these ${list.size} notifications") {
+            TvService.instance?.clearHistory()
+            recreate()
+        }
         for (n in list) {
             val time = DateUtils.getRelativeTimeSpanString(n.time, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
             val title = n.title.ifBlank { n.app }

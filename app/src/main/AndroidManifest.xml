@@ -95,6 +95,11 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".phone.PhoneService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
         <receiver android:name=".phone.ActionReceiver" android:exported="false" />
         <receiver android:name=".common.InstallReceiver" android:exported="false" />
     </application>

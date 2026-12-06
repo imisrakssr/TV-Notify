@@ -16,6 +16,9 @@ import java.io.OutputStream
 object Proto {
     const val SERVICE_TYPE = "_tvnotify._tcp"
     const val DEFAULT_PORT = 47800
+    /** UDP: phones broadcast PROBE here, the TV answers with {id, name, port} (backup for NSD). */
+    const val BEACON_PORT = 47801
+    const val PROBE = "TVNOTIFY?"
     const val VERSION = 1
     const val MAX_LINE = 1 shl 20
 

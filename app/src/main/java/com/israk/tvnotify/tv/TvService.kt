@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
+import android.net.wifi.WifiManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -25,6 +27,8 @@ import com.israk.tvnotify.common.Privacy
 import com.israk.tvnotify.common.Proto
 import org.json.JSONObject
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -83,6 +87,8 @@ class TvService : Service() {
     private var nsd: NsdManager? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var multicast: WifiManager.MulticastLock? = null
+    @Volatile private var beacon: DatagramSocket? = null
 
     private inner class Client(val sock: Socket, val w: LineWriter) {
         fun send(o: JSONObject) = io.execute {
@@ -101,13 +107,45 @@ class TvService : Service() {
         startServer()
         val cm = getSystemService(ConnectivityManager::class.java)
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                // the IP may have changed: advertise again so phones find the TV
-                App.main.removeCallbacks(reAdvertise)
-                App.main.postDelayed(reAdvertise, 1500)
-            }
+            override fun onAvailable(network: Network) = ipMayHaveChanged(force = true)
+            // DHCP can hand the TV a new IP on the same Wi-Fi
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = ipMayHaveChanged(force = false)
         }
         runCatching { cm.registerDefaultNetworkCallback(cb); netCallback = cb }
+        // without this some TV Wi-Fi chips drop the broadcasts / mDNS queries phones use to find the TV
+        multicast = runCatching {
+            getSystemService(WifiManager::class.java).createMulticastLock("tvnotify").apply { setReferenceCounted(false); acquire() }
+        }.getOrNull()
+        startBeacon()
+    }
+
+    private var lastIp: String? = null
+    private var forceAdvertise = false
+
+    private fun ipMayHaveChanged(force: Boolean) {
+        App.main.post { if (force) forceAdvertise = true }
+        App.main.removeCallbacks(reAdvertise)
+        App.main.postDelayed(reAdvertise, 1500)
+    }
+
+    /** Answers phones' UDP broadcast probes, so they find the TV even when its IP changed and mDNS is slow. */
+    private fun startBeacon() = thread(name = "tv-beacon", isDaemon = true) {
+        val sock = runCatching {
+            DatagramSocket(null as java.net.SocketAddress?).apply { reuseAddress = true; broadcast = true; bind(InetSocketAddress(Proto.BEACON_PORT)) }
+        }.getOrNull() ?: return@thread
+        beacon = sock
+        val buf = ByteArray(256)
+        while (running) {
+            try {
+                val pk = DatagramPacket(buf, buf.size)
+                sock.receive(pk)
+                if (String(pk.data, 0, pk.length, Charsets.UTF_8).trim() != Proto.PROBE || port <= 0) continue
+                val reply = Proto.obj("tv", "id" to TvPrefs.tvId, "name" to tvName(), "port" to port).toString().toByteArray()
+                sock.send(DatagramPacket(reply, reply.size, pk.address, pk.port))
+            } catch (e: Exception) {
+                if (sock.isClosed) break
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -118,6 +156,8 @@ class TvService : Service() {
         App.main.removeCallbacks(reAdvertise)
         netCallback?.let { cb -> runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) } }
         unregisterNsd()
+        runCatching { beacon?.close() }
+        runCatching { multicast?.release() }
         runCatching { server?.close() }
         runCatching { current?.sock?.close() }
         overlay.release()
@@ -149,7 +189,7 @@ class TvService : Service() {
         }.recoverCatching { ServerSocket(0) }.getOrNull() ?: return@thread
         server = ss
         port = ss.localPort
-        App.ui { registerNsd(); changed() }
+        App.ui { lastIp = localIp(); registerNsd(); changed() }
         while (running) {
             val s = try { ss.accept() } catch (e: IOException) { if (ss.isClosed) break else continue }
             thread(name = "tv-client", isDaemon = true) { handle(s) }
@@ -195,7 +235,7 @@ class TvService : Service() {
             changed()
             w.send(Proto.obj("welcome", "token" to TvPrefs.token, "id" to TvPrefs.tvId, "name" to tvName()))
             w.send(configJson())
-            s.soTimeout = 75_000 // the phone pings every 20 s
+            s.soTimeout = 45_000 // the phone pings every 15 s
             while (running) {
                 val m = r.readJson() ?: break
                 when (m.optString("t")) {
@@ -251,9 +291,25 @@ class TvService : Service() {
 
     val isConnected get() = current != null
 
+    fun clearHistory() {
+        history.clear()
+        changed()
+    }
+
     // ------------------------------------------------------------------ NSD (mDNS)
 
-    private val reAdvertise = Runnable { if (running) { registerNsd(); changed() } }
+    private val reAdvertise = Runnable {
+        if (!running) return@Runnable
+        val ip = localIp()
+        if (ip != lastIp || forceAdvertise) {
+            // the phone's connection was to the old address: drop it so it reconnects to the new one right away
+            if (ip != lastIp) current?.let { c -> io.execute { runCatching { c.sock.close() } } }
+            lastIp = ip
+            forceAdvertise = false
+            registerNsd()
+        }
+        changed()
+    }
 
     private fun registerNsd() {
         if (port <= 0) return

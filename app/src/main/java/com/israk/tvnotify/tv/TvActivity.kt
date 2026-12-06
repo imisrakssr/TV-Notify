@@ -311,9 +311,14 @@ class TvActivity : Activity() {
     }
 }
 
-/** Starts the receiver when the TV boots and after an app update. */
+/** Starts the receiver (TV) or the connection (phone) after boot and after an app update. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (App.isTv(context) && TvPrefs.bootStart) TvService.start(context)
+        if (App.isTv(context)) {
+            if (TvPrefs.bootStart) TvService.start(context)
+        } else if (com.israk.tvnotify.phone.PhonePrefs.token != null) {
+            com.israk.tvnotify.phone.PhoneLink.start()
+            com.israk.tvnotify.phone.PhoneService.sync(context)
+        }
     }
 }

@@ -5,14 +5,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -158,19 +161,22 @@ class NotifyListener : NotificationListenerService() {
     }.getOrNull()
 }
 
-/** The optional ongoing "Connected to TV" notification on the phone, with Pause / Resume. */
+/**
+ * The phone's ongoing "Connected to TV" notification (with Pause / Resume). Android needs it for the foreground
+ * service that keeps the connection alive while the app is in the background; "Show connected notification" Off
+ * moves it to a silent, collapsed channel instead.
+ */
 object StatusNotif {
-    private const val ID = 11
+    const val ID = 11
     private const val CHANNEL = "status"
+    private const val CHANNEL_QUIET = "status_quiet"
 
-    fun update() {
-        val ctx = App.instance
-        if (App.isTv(ctx)) return
+    fun build(ctx: Context): Notification {
         val nm = ctx.getSystemService(NotificationManager::class.java)
-        if (!PhonePrefs.showStatus || PhonePrefs.token == null || !NotifyListener.bound) { nm.cancel(ID); return }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Connection status", NotificationManager.IMPORTANCE_LOW).apply {
+            setShowBadge(false)
+        })
+        nm.createNotificationChannel(NotificationChannel(CHANNEL_QUIET, "Connection (hidden)", NotificationManager.IMPORTANCE_MIN).apply {
             setShowBadge(false)
         })
         val tv = PhonePrefs.tvName ?: "TV"
@@ -182,7 +188,7 @@ object StatusNotif {
             else -> "Looking for $tv…"
         }
         val open = PendingIntent.getActivity(ctx, 0, Intent(ctx, PhoneActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val b = Notification.Builder(ctx, CHANNEL)
+        val b = Notification.Builder(ctx, if (PhonePrefs.showStatus) CHANNEL else CHANNEL_QUIET)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(if (PhoneLink.state == PhoneLink.State.CONNECTED) "Connected to $tv" else "TV Notify")
             .setContentText(text)
@@ -194,11 +200,22 @@ object StatusNotif {
         if (PhoneLink.state == PhoneLink.State.STOPPED) b.addAction(action(ctx, "reconnect", "Reconnect"))
         else if (paused) b.addAction(action(ctx, "resume", "Resume"))
         else b.addAction(action(ctx, "pause", "Pause"))
-        nm.notify(ID, b.build())
+        return b.build()
+    }
+
+    fun update() {
+        val ctx = App.instance
+        if (App.isTv(ctx)) return
+        PhoneService.sync(ctx)
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        if (!PhoneService.running) { nm.cancel(ID); return }
+        if (Build.VERSION.SDK_INT < 33 ||
+            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) runCatching { nm.notify(ID, build(ctx)) }
         // come back when a timed pause ends, so the text is right
         App.main.removeCallbacks(refresh)
         val until = PhonePrefs.pausedUntil
-        if (paused && until != Long.MAX_VALUE) App.main.postDelayed(refresh, until - System.currentTimeMillis() + 500)
+        if (PhonePrefs.isPaused && until != Long.MAX_VALUE) App.main.postDelayed(refresh, until - System.currentTimeMillis() + 500)
     }
 
     private val refresh = Runnable { PhoneLink.changed() }
@@ -212,6 +229,45 @@ object StatusNotif {
         val pi = PendingIntent.getBroadcast(ctx, what.hashCode(), Intent(ctx, ActionReceiver::class.java).setAction(what),
             PendingIntent.FLAG_IMMUTABLE)
         return Notification.Action.Builder(null, label, pi).build()
+    }
+}
+
+/**
+ * Keeps the app in the foreground while it is paired, so Android (and phone makers' battery savers) don't freeze
+ * the connection to the TV when the app is minimised or the screen is off.
+ */
+class PhoneService : Service() {
+    companion object {
+        @Volatile var running = false
+            private set
+
+        fun sync(ctx: Context) {
+            val want = !App.isTv(ctx) && PhonePrefs.token != null && !PhonePrefs.stopped
+            if (want && !running) runCatching { ctx.startForegroundService(Intent(ctx, PhoneService::class.java)) }
+            else if (!want && running) runCatching { ctx.stopService(Intent(ctx, PhoneService::class.java)) }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val ok = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                startForeground(StatusNotif.ID, StatusNotif.build(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            else startForeground(StatusNotif.ID, StatusNotif.build(this))
+        }.isSuccess
+        if (!ok) { stopSelf(); return }
+        running = true
+        PhoneLink.start()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onDestroy() {
+        running = false
+        PhoneLink.changed()
+        super.onDestroy()
     }
 }
 
