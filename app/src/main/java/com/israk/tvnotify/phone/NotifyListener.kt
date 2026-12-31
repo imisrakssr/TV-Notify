@@ -20,6 +20,10 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.TextView
 import com.israk.tvnotify.App
 import com.israk.tvnotify.R
 import com.israk.tvnotify.common.Notif
@@ -152,12 +156,23 @@ class NotifyListener : NotificationListenerService() {
             return
         }
 
-        var title = (ex.getCharSequence(Notification.EXTRA_TITLE) ?: ex.getCharSequence(Notification.EXTRA_TITLE_BIG))?.toString().orEmpty()
+        val shortTitle = filled(ex, Notification.EXTRA_TITLE)
+        val bigTitle = filled(ex, Notification.EXTRA_TITLE_BIG)
+        // the expanded title can hold the whole sentence ("Rahim reacted to your photo") when the short one is only the name
+        var title = (if (shortTitle != null && bigTitle != null && bigTitle.startsWith(shortTitle)) bigTitle else shortTitle ?: bigTitle).orEmpty()
         val conv = ex.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+        // apps may leave any of these empty, so an empty one never hides the next
         var text = lastMessage(ex)
-            ?: (ex.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString()
-            ?: ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.lastOrNull()?.toString()
+            ?: filled(ex, Notification.EXTRA_BIG_TEXT)
+            ?: filled(ex, Notification.EXTRA_TEXT)
+            ?: ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.lastOrNull { !it.isNullOrBlank() }?.toString()
             ?: ""
+        if (!call && (text.isBlank() || text.trim() == title.trim())) {
+            val known = setOf(title.trim(), Apps.label(this, pkg))
+            text = n.tickerText?.toString()?.trim()?.takeIf { it.isNotEmpty() && it !in known }
+                ?: drawnText(n, known)
+                ?: ""
+        }
         if (!conv.isNullOrBlank() && conv != title) title = if (title.isBlank()) conv else "$title · $conv"
         if (call && text.isBlank()) text = "Incoming call"
         title = title.trim().take(140)
@@ -181,9 +196,32 @@ class NotifyListener : NotificationListenerService() {
             time = sbn.postTime,
             avatar = if (content == Proto.CONTENT_APP) null else avatar(n),
         )
-        Trace.log("forward ${if (call) "call" else "notification"} from $pkg (link ${PhoneLink.state})")
+        // lengths only, never the content: shows where an app puts its text
+        fun len(key: String) = ex.getCharSequence(key)?.length ?: -1
+        Trace.log("forward ${if (call) "call" else "notification"} from $pkg (link ${PhoneLink.state}; sent ${title.length}/${text.length}; " +
+            "title ${len(Notification.EXTRA_TITLE)} bigTitle ${len(Notification.EXTRA_TITLE_BIG)} text ${len(Notification.EXTRA_TEXT)} " +
+            "bigText ${len(Notification.EXTRA_BIG_TEXT)} ticker ${n.tickerText?.length ?: -1})")
         PhoneLink.send(Privacy.apply(raw, content, PhonePrefs.hideOtp).toJson())
         PhoneLink.sent++
+    }
+
+    private fun filled(ex: Bundle, key: String): String? = ex.getCharSequence(key)?.toString()?.takeIf { it.isNotBlank() }
+
+    /** Last resort for apps that draw their own notification layout: the longest text visible in it. */
+    @Suppress("DEPRECATION")
+    private fun drawnText(n: Notification, known: Set<String>): String? {
+        for (rv in listOfNotNull(n.contentView, n.bigContentView)) {
+            val found = ArrayList<String>()
+            runCatching { collectText(rv.apply(this, FrameLayout(this)), found) }
+            found.map { it.trim() }.filter { it.length > 5 && it !in known }.maxByOrNull { it.length }?.let { return it }
+        }
+        return null
+    }
+
+    private fun collectText(v: View, into: MutableList<String>) {
+        if (v.visibility != View.VISIBLE) return
+        if (v is TextView) into.add(v.text?.toString().orEmpty())
+        if (v is ViewGroup) for (i in 0 until v.childCount) collectText(v.getChildAt(i), into)
     }
 
     /** Newest message of a MessagingStyle notification (WhatsApp, Messenger, SMS…). */

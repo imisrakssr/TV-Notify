@@ -394,7 +394,8 @@ class Overlay(private val ctx: Context) {
         }
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         val title = Ui.text(ctx, n.title.ifBlank { n.app }, lk.titleSp, lk.text, true).apply {
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            // a title without a message is often the whole sentence ("Rahim reacted to your photo"): don't cut it
+            maxLines = if (n.text.isBlank()) 3 else 1; ellipsize = TextUtils.TruncateAt.END
         }
         col.addView(title)
         val body = Ui.text(ctx, n.text, lk.bodySp, lk.sub).apply {
